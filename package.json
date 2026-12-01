@@ -7,6 +7,7 @@
     "deploy": "trigger deploy",
     "typecheck": "tsc --noEmit",
     "demo:stockout": "npx trigger.dev tasks trigger simulate-inventory-low --payload '{\"sku\":\"ESP-GASKET-58\"}'",
+    "reset": "tsx delete.ts",
     "test": "node --import tsx --test src/lib/*.test.ts"
   },
   "keywords": [],

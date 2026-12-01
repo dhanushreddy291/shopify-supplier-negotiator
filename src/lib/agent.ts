@@ -22,7 +22,7 @@ registerTelemetry(new OpenTelemetry());
 const STORE_NAME = process.env.STORE_NAME || "Acme Coffee Works";
 const STORE_ADDRESS = process.env.STORE_ADDRESS || "1450 Valencia St, San Francisco, CA 94110";
 
-function quoteTotal(
+export function quoteTotal(
   quote: Pick<SupplierQuote, "unitPrice" | "shippingCost">,
   quantity: number
 ): number {
@@ -46,7 +46,7 @@ export type SupplierEmailOutcome =
   | { timedOut: true; round: number }
   | { timedOut: false; round: number; replyText: string };
 
-type NegotiationOutcome = {
+export type NegotiationOutcome = {
   status: "quoted" | "no_response" | "declined";
   finalQuote?: SupplierQuote;
   log: string;

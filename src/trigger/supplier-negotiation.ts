@@ -1,6 +1,6 @@
 import { logger, metadata, task, tasks, wait } from "@trigger.dev/sdk";
 import { runNegotiationAgent, type SupplierEmailOutcome } from "../lib/agent";
-import { isMockMode, recipientTag, sendEmail, threadTag } from "../lib/email";
+import { isMockMode, sendEmail, threadTag } from "../lib/email";
 import { modelCallLimit } from "../lib/limits";
 import {
   formatCounterofferEmail,
@@ -45,6 +45,21 @@ export const negotiateWithSupplierTask = task({
       .set("supplierName", supplier.name)
       .set("sku", product.sku);
 
+    function createWaitToken(threadId: string) {
+      return wait.createToken({
+        timeout: isMockMode() ? "5m" : REPLY_TIMEOUT,
+        idempotencyKey: `rfq:${caseId}:${supplier.id}:${round}`,
+        tags: [
+          "procurement",
+          "kind:rfq",
+          `case:${caseId}`,
+          `supplier:${supplier.id}`,
+          `round:${round}`,
+          threadTag(threadId),
+        ],
+      });
+    }
+
     async function sendAndWait(text: string): Promise<SupplierEmailOutcome> {
       round += 1;
       metadata.set("round", round);
@@ -54,43 +69,35 @@ export const negotiateWithSupplierTask = task({
           ? `Quote request: ${orderQuantity} × ${product.title}`
           : `Re: Quote request: ${orderQuantity} × ${product.title}`;
 
+      const replyThread =
+        lastReply?.inboxId && lastReply?.threadId
+          ? {
+              inboxId: lastReply.inboxId,
+              threadId: lastReply.threadId,
+              emailId: lastReply.emailId,
+            }
+          : undefined;
+
+      const preCreatedToken = replyThread
+        ? await createWaitToken(replyThread.threadId)
+        : undefined;
+
       const sent = await sendEmail({
         to: supplier.email,
         subject,
         text: text.trim(),
         idempotencyKey: `rfq-email:${caseId}:${supplier.id}:${round}`,
-        replyToThread:
-          lastReply?.inboxId && lastReply?.threadId
-            ? {
-                inboxId: lastReply.inboxId,
-                threadId: lastReply.threadId,
-                emailId: lastReply.emailId,
-              }
-            : undefined,
+        replyToThread: replyThread,
       });
 
-      const threadId = sent.threadId ?? lastReply?.threadId;
-
-      const token = await wait.createToken({
-        timeout: isMockMode() ? "5m" : REPLY_TIMEOUT,
-        idempotencyKey: `rfq:${caseId}:${supplier.id}:${round}`,
-        tags: [
-          "procurement",
-          "kind:rfq",
-          `case:${caseId}`,
-          `supplier:${supplier.id}`,
-          `round:${round}`,
-          recipientTag(supplier.email),
-          ...(threadId ? [threadTag(threadId)] : []),
-        ],
-      });
+      const token = preCreatedToken ?? (await createWaitToken(sent.threadId));
 
       if (isMockMode()) {
         await tasks.trigger(
           "simulate-supplier-reply",
           {
             tokenId: token.id,
-            threadId,
+            threadId: sent.threadId,
             supplierId: supplier.id,
             sku: product.sku,
             round,
@@ -109,7 +116,7 @@ export const negotiateWithSupplierTask = task({
       lastReply = waited.output;
       return { timedOut: false, round, replyText: waited.output.text };
     }
-    
+
     const initial = await sendAndWait(
       formatRfqEmail({
         supplierName: supplier.name,

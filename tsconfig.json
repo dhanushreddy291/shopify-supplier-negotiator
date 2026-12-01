@@ -13,5 +13,5 @@
     "types": ["node"],
     "noEmit": true
   },
-  "include": ["src/**/*.ts", "trigger.config.ts"]
+  "include": ["src/**/*.ts", "trigger.config.ts", "delete.ts"]
 }

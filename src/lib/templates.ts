@@ -96,13 +96,13 @@ export function formatApprovalEmail(input: {
     `  Lead time:  ${rec.leadTimeDays} days`,
     "",
     `Why: ${rec.rationale}`,
-    rec.risks.length ? `Risks:\n${rec.risks.map((r) => `- ${r}`).join("\n")}` : "",
+    rec.risks.length ? `Risks:\n${rec.risks.map((r) => `- ${r}`).join("\n")}` : null,
     "",
     `All quotes:\n${rows}`,
     "",
     `Reply APPROVE or REJECT (you may add delivery notes).`,
   ]
-    .filter(Boolean)
+    .filter((line): line is string => line !== null)
     .join("\n");
 }
 
@@ -125,12 +125,12 @@ export function formatPurchaseOrderEmail(input: {
     `  Payment terms:      ${po.paymentTerms}`,
     `  Requested delivery: ${po.requestedDeliveryDate} (${po.leadTimeDays}d lead)`,
     `  Ship to:            ${storeName}, ${storeAddress}`,
-    po.approvalNote ? `  Owner notes:        ${po.approvalNote}` : "",
+    po.approvalNote ? `  Owner notes:        ${po.approvalNote}` : null,
     "",
     `Approved by ${po.approvedBy} on ${po.approvedAt}.`,
     "",
     `Thank you,\n${storeName} procurement`,
   ]
-    .filter(Boolean)
+    .filter((line): line is string => line !== null)
     .join("\n");
 }

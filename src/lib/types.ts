@@ -43,7 +43,7 @@ export type SupplierQuote = {
 export type InboundReply = {
   emailId: string;
   inboxId?: string;
-  threadId?: string;
+  threadId: string;
   from: string;
   subject: string;
   text: string;

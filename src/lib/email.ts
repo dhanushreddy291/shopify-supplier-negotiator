@@ -2,14 +2,6 @@ import { randomBytes } from "node:crypto";
 import { logger } from "@trigger.dev/sdk";
 import { Resend } from "resend";
 
-/**
- * Resend outbound/inbound email helpers and waitpoint correlation tags.
- *
- * EMAIL_MODE controls how outbound email behaves:
- *   - mock (default): nothing is sent; demo tasks simulate replies after 3s.
- *   - resend: sends real emails via Resend to supplier addresses in catalog.ts and OWNER_EMAIL.
- */
-
 export function newCaseId(): string {
   return `pc_${randomBytes(6).toString("hex")}`;
 }
@@ -18,19 +10,15 @@ export function newPurchaseOrderNumber(caseId: string): string {
   return `PO-${new Date().getUTCFullYear()}-${caseId.replace(/^pc_/, "").toUpperCase()}`;
 }
 
-/** Tag attached to a waitpoint token for Resend `thread_id` correlation. */
 export function threadTag(threadId: string): string {
   return `thread:${threadId}`;
-}
-
-export function recipientTag(email: string): string {
-  return `to:${bareAddress(email)}`;
 }
 
 export type EmailMode = "mock" | "resend";
 
 export type InboundEmail = {
   id: string;
+  inboxId?: string;
   direction: "inbound" | "outbound";
   from: string;
   to: string[];
@@ -74,7 +62,7 @@ export async function sendEmail(input: {
   text: string;
   idempotencyKey: string;
   replyToThread?: ReplyThreadRef;
-}): Promise<{ id: string; threadId?: string }> {
+}): Promise<{ id: string; threadId: string }> {
   if (isMockMode()) {
     const id = `mock_${input.idempotencyKey}`;
     const threadId = input.replyToThread?.threadId ?? `mock_thread_${input.idempotencyKey}`;
@@ -91,11 +79,12 @@ export async function sendEmail(input: {
   const resend = getResend();
 
   if (input.replyToThread) {
+    const thread = input.replyToThread;
     const { data, error } = await resend.inboxes.threads.emails.reply(
       {
-        inboxId: input.replyToThread.inboxId,
-        threadId: input.replyToThread.threadId,
-        emailId: input.replyToThread.emailId,
+        inboxId: thread.inboxId,
+        threadId: thread.threadId,
+        emailId: thread.emailId,
         text: input.text,
       },
       { idempotencyKey: input.idempotencyKey }
@@ -108,80 +97,134 @@ export async function sendEmail(input: {
     logger.info("Threaded reply sent via Resend Inbox", {
       id: data.id,
       to: input.to,
-      threadId: input.replyToThread.threadId,
+      threadId: thread.threadId,
     });
-    return { id: data.id, threadId: input.replyToThread.threadId };
+    return { id: data.id, threadId: thread.threadId };
   }
 
-  // When RESEND_INBOX_ID is configured, send new outbound threads through the
-  // Resend Inbox (drafts.create -> drafts.send -> drafts.get) so Resend creates
-  // and returns a `thread_id` that inbound replies will carry in webhook payloads.
-  const inboxId = process.env.RESEND_INBOX_ID?.trim();
-  if (inboxId) {
-    const { data: created, error: createError } = await resend.inboxes.drafts.create(
-      {
-        inboxId,
-        to: [input.to],
-        subject: input.subject,
-        text: input.text,
-      },
-      { idempotencyKey: `${input.idempotencyKey}:draft` }
-    );
+  const inboxId = requireInboxId();
 
-    if (createError || !created) {
-      throw new Error(`Failed to create inbox draft: ${createError?.message ?? "no data"}`);
-    }
-
-    const { data: sent, error: sendError } = await resend.inboxes.drafts.send(
-      { inboxId, draftId: created.id },
-      { idempotencyKey: input.idempotencyKey }
-    );
-
-    if (sendError && sendError.statusCode !== 409) {
-      throw new Error(`Failed to send inbox draft: ${sendError.message}`);
-    }
-
-    const { data: draft, error: getError } = await resend.inboxes.drafts.get({
-      inboxId,
-      draftId: created.id,
-    });
-
-    if (getError) {
-      logger.warn("Sent inbox draft but failed to read back thread_id", {
-        draftId: created.id,
-        error: getError.message,
-      });
-    }
-
-    const emailId = sent?.id ?? draft?.email_id ?? created.id;
-    const threadId = draft?.thread_id ?? undefined;
-
-    logger.info("Email sent via Resend Inbox", {
-      id: emailId,
-      threadId,
-      to: input.to,
-      subject: input.subject,
-    });
-    return { id: emailId, threadId };
-  }
-
-  const { data, error } = await resend.emails.send(
+  const { data: created, error: createError } = await resend.inboxes.drafts.create(
     {
-      from: process.env.PROCUREMENT_FROM_EMAIL || "Acme Procurement <procurement@resend.dev>",
-      to: input.to,
+      inboxId,
+      to: [input.to],
       subject: input.subject,
       text: input.text,
-      replyTo: process.env.PROCUREMENT_REPLY_TO,
     },
+    { idempotencyKey: `${input.idempotencyKey}:draft` }
+  );
+
+  if (createError || !created) {
+    throw new Error(`Failed to create inbox draft: ${createError?.message ?? "no data"}`);
+  }
+
+  const { data: sent, error: sendError } = await resend.inboxes.drafts.send(
+    { inboxId, draftId: created.id },
     { idempotencyKey: input.idempotencyKey }
   );
 
-  if (error || !data) {
-    throw new Error(`Failed to send email: ${error?.message ?? "no data"}`);
+  if (sendError && sendError.statusCode !== 409) {
+    throw new Error(`Failed to send inbox draft: ${sendError.message}`);
   }
 
-  logger.info("Email sent via Resend", { id: data.id, to: input.to, subject: input.subject });
-  return { id: data.id };
+  const { emailId, threadId } = await resolveSentThread({
+    inboxId,
+    draftId: created.id,
+    sentEmailId: sent?.id,
+  });
+
+  logger.info("Email sent via Resend Inbox", {
+    id: emailId,
+    draftId: created.id,
+    threadId,
+    to: input.to,
+    subject: input.subject,
+  });
+  return { id: emailId, threadId };
+}
+
+const THREAD_RESOLVE_ATTEMPTS = 4;
+const THREAD_RESOLVE_DELAY_MS = 250;
+
+async function resolveSentThread(input: {
+  inboxId: string;
+  draftId: string;
+  sentEmailId?: string;
+}): Promise<{ emailId: string; threadId: string }> {
+  const resend = getResend();
+  let emailId = input.sentEmailId;
+  let lastError: string | undefined;
+
+  for (let attempt = 0; attempt < THREAD_RESOLVE_ATTEMPTS; attempt += 1) {
+    if (attempt > 0) await sleep(THREAD_RESOLVE_DELAY_MS);
+
+    const { data: draft, error } = await resend.inboxes.drafts.get({
+      inboxId: input.inboxId,
+      draftId: input.draftId,
+    });
+    if (error) {
+      lastError = error.message;
+    } else if (draft) {
+      emailId = emailId ?? draft.email_id ?? undefined;
+      if (draft.thread_id && emailId) {
+        return { emailId, threadId: draft.thread_id };
+      }
+    }
+
+    if (attempt > 0 && emailId) {
+      try {
+        const threadId = await findThreadContainingEmail(input.inboxId, emailId);
+        if (threadId) return { emailId, threadId };
+      } catch (error) {
+        lastError = error instanceof Error ? error.message : String(error);
+      }
+    }
+  }
+
+  throw new Error(
+    `Sent inbox draft ${input.draftId} but could not resolve its thread_id` +
+      (lastError ? `: ${lastError}` : "")
+  );
+}
+
+async function findThreadContainingEmail(
+  inboxId: string,
+  emailId: string
+): Promise<string | undefined> {
+  const resend = getResend();
+  const { data, error } = await resend.inboxes.threads.list({
+    inboxId,
+    folders: ["sent"],
+    limit: 10,
+  });
+  if (error || !data) {
+    throw new Error(`Failed to list inbox threads: ${error?.message ?? "no data"}`);
+  }
+
+  for (const thread of data.data) {
+    const { data: emails, error: emailError } = await resend.inboxes.threads.emails.list({
+      inboxId,
+      threadId: thread.id,
+      limit: 10,
+    });
+    if (emailError || !emails) {
+      throw new Error(`Failed to list thread emails: ${emailError?.message ?? "no data"}`);
+    }
+    if (emails.data.some((message) => message.id === emailId)) return thread.id;
+  }
+  return undefined;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export function requireInboxId(): string {
+  const inboxId = process.env.RESEND_INBOX_ID?.trim();
+  if (!inboxId) {
+    throw new Error("RESEND_INBOX_ID is required when EMAIL_MODE=resend");
+  }
+  return inboxId;
 }
 
 export async function fetchInboundEmail(input: {
@@ -196,6 +239,7 @@ export async function fetchInboundEmail(input: {
   }
   return {
     id: data.id,
+    inboxId: input.inboxId,
     direction: data.direction,
     from: data.from,
     to: data.to,
@@ -210,22 +254,89 @@ export function bareAddress(raw: string): string {
   return (raw.match(/<([^<>]+)>/)?.[1] ?? raw).trim().toLowerCase();
 }
 
+function isAttributionHeader(line: string): boolean {
+  return (
+    /^On .+wrote:\s*$/i.test(line) ||
+    /^-{2,}\s*Original Message\s*-{2,}\s*$/i.test(line) ||
+    /^_{10,}\s*$/.test(line) ||
+    /^Begin forwarded message:\s*$/i.test(line) ||
+    /^From:\s+.*@\S+/i.test(line) ||
+    /^Sent:\s+.+\d{4}/i.test(line) ||
+    /^Subject:\s+\S/i.test(line) ||
+    /^\S.*\b\d{4}\b.*\bby\b\s+\S+@\S+:\s*$/i.test(line)
+  );
+}
+
 export function stripQuotedReply(text: string): string {
   const normalized = text.replace(/\r\n?/g, "\n").trim();
   const kept: string[] = [];
 
   for (const line of normalized.split("\n")) {
     const trimmed = line.trim();
-    if (
-      /^On .+wrote:\s*$/i.test(trimmed) ||
-      /^-{2,}\s*Original Message\s*-{2,}\s*$/i.test(trimmed) ||
-      /^_{10,}\s*$/.test(trimmed) ||
-      /^Begin forwarded message:\s*$/i.test(trimmed)
-    ) {
+    if (isAttributionHeader(trimmed)) {
       break;
     }
     if (!trimmed.startsWith(">")) kept.push(line);
   }
 
-  return kept.join("\n").trim() || normalized;
+  const stripped = kept.join("\n").trim();
+
+  const firstLine = normalized.split("\n").find((line) => line.trim() !== "") ?? "";
+  const startsQuoted = firstLine.trimStart().startsWith(">");
+  if (!hasSubstance(stripped) && startsQuoted) {
+    const recovered = dequote(normalized);
+    return hasSubstance(recovered) ? recovered : stripped;
+  }
+
+  return stripped;
+}
+
+function hasSubstance(text: string): boolean {
+  const withoutSignature = text.split(/\n--\s*\n|^--\s*$/m)[0] ?? "";
+  const body = withoutSignature
+    .replace(/\n?Secured with [\s\S]*$/i, "")
+    .replace(/https?:\/\/\S+/gi, "")
+    .trim();
+  const words = body.split(/\s+/).filter(Boolean).length;
+
+  return (
+    /[A-Za-z]{3,}/.test(body) &&
+    (/\d/.test(body) ||
+      /\b(approve(?:d)?|reject(?:ed)?|accept(?:ed)?|decline(?:d)?|agree(?:d)?|yes|no|okay|ok|proceed|ship|order|quote|price|deal)\b/i.test(
+        body
+      ) ||
+      words >= 5)
+  );
+}
+
+function dequote(text: string): string {
+  const out: string[] = [];
+  let started = false;
+  let ended = false;
+
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith(">")) {
+      if (started) {
+        ended = true;
+        break;
+      }
+      continue;
+    }
+
+    const content = trimmed.replace(/^>\s?/, "").trimEnd();
+    if (started && (/^--\s*$/.test(content) || isAttributionHeader(content))) {
+      ended = true;
+      break;
+    }
+    if (content) {
+      out.push(content);
+      started = true;
+    } else if (started) {
+      out.push("");
+    }
+  }
+
+  if (!started || !ended) return "";
+  return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }

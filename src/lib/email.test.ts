@@ -6,7 +6,7 @@ import {
   isMockMode,
   newCaseId,
   newPurchaseOrderNumber,
-  recipientTag,
+  requireInboxId,
   sendEmail,
   stripQuotedReply,
   threadTag,
@@ -57,10 +57,41 @@ test("bareAddress and waitpoint tags normalize display names and thread IDs", ()
   assert.equal(bareAddress("Harbor Supply <Sales@Harbor.Example>"), "sales@harbor.example");
   assert.equal(bareAddress("owner@example.com"), "owner@example.com");
   assert.equal(threadTag("thr_123"), "thread:thr_123");
-  assert.equal(recipientTag("Owner <Owner@Example.com>"), "to:owner@example.com");
   const caseId = newCaseId();
   assert.match(caseId, /^pc_[0-9a-f]{12}$/);
   assert.match(newPurchaseOrderNumber(caseId), /^PO-\d{4}-[0-9A-F]{12}$/);
+});
+
+test("sendEmail reuses the thread id when replying", async () => {
+  const saved = process.env.EMAIL_MODE;
+  process.env.EMAIL_MODE = "mock";
+  try {
+    const sent = await sendEmail({
+      to: harbor.email,
+      subject: "Re: RFQ",
+      text: "Counteroffer",
+      idempotencyKey: "rfq-email:case2:2",
+      replyToThread: { inboxId: "inbox_1", threadId: "thr_123", emailId: "eml_1" },
+    });
+    assert.equal(sent.id, "mock_rfq-email:case2:2");
+    assert.equal(sent.threadId, "thr_123");
+  } finally {
+    if (saved === undefined) delete process.env.EMAIL_MODE;
+    else process.env.EMAIL_MODE = saved;
+  }
+});
+
+test("requireInboxId trims RESEND_INBOX_ID and fails loudly when missing", () => {
+  const saved = process.env.RESEND_INBOX_ID;
+  try {
+    process.env.RESEND_INBOX_ID = "  inbox_123  ";
+    assert.equal(requireInboxId(), "inbox_123");
+    delete process.env.RESEND_INBOX_ID;
+    assert.throws(() => requireInboxId(), /RESEND_INBOX_ID is required/);
+  } finally {
+    if (saved === undefined) delete process.env.RESEND_INBOX_ID;
+    else process.env.RESEND_INBOX_ID = saved;
+  }
 });
 
 test("stripQuotedReply drops quoted thread history", () => {
@@ -72,6 +103,99 @@ test("stripQuotedReply drops quoted thread history", () => {
   ].join("\n");
 
   assert.equal(stripQuotedReply(email), "We can do $8.85 per unit, 5 day lead time.");
+});
+
+test("stripQuotedReply recovers a fully-quoted reply (Tuta-style)", () => {
+  const email = [
+    ">",
+    "> We can do $8.70/unit, 6 days — that's our best.",
+    ">",
+    ">",
+    "-- ",
+    "Secured with Tuta Mail:",
+    "https://tuta.com/free-email",
+    "",
+    "Nov 30, 2026, 11:26 PM by procurement@acme-coffee.example:",
+    "",
+    "> We're looking to order 50 units.",
+    ">",
+    "> Please reply with your quote.",
+  ].join("\n");
+
+  const stripped = stripQuotedReply(email);
+  assert.match(stripped, /\$8\.70\/unit/);
+  assert.doesNotMatch(stripped, /\$9\.00/);
+});
+
+test("stripQuotedReply recovers quoted replies that end at a Tuta attribution", () => {
+  const approve = [
+    "> Approve. Looks good.",
+    ">",
+    "> -- ",
+    "> Secured with Tuta Mail:",
+    "> https://tuta.com/free-email",
+    "",
+    "Nov 30, 2026, 11:26 PM by procurement@acme-coffee.example:",
+    "",
+    "> We can do $9.00 per unit.",
+  ].join("\n");
+  assert.equal(stripQuotedReply(approve), "Approve. Looks good.");
+
+  const price = [
+    "> Sure, $8.70/unit it is.",
+    "Nov 30, 2026, 11:26 PM by procurement@acme-coffee.example:",
+    "",
+    "> We can do $9.00 per unit.",
+  ].join("\n");
+  const stripped = stripQuotedReply(price);
+  assert.match(stripped, /\$8\.70\/unit/);
+  assert.doesNotMatch(stripped, /\$9\.00/);
+});
+
+test("stripQuotedReply keeps decision-only and non-numeric replies", () => {
+  assert.equal(
+    stripQuotedReply("Thanks, that works for us. Please proceed."),
+    "Thanks, that works for us. Please proceed."
+  );
+  assert.equal(stripQuotedReply("APPROVE"), "APPROVE");
+  assert.equal(stripQuotedReply("Yes, please ship."), "Yes, please ship.");
+});
+
+test("stripQuotedReply never promotes a quote-only message into a reply", () => {
+  const stripped = stripQuotedReply(["> Old price was $9.00 per unit.", "> MOQ 50."].join("\n"));
+  assert.equal(stripped, "");
+  assert.doesNotMatch(stripped, /\$9\.00/);
+});
+
+test("stripQuotedReply keeps multiple quoted reply paragraphs but stops at the original", () => {
+  const email = [
+    "> We can do $8.70/unit.",
+    ">",
+    "> Shipping is included.",
+    ">",
+    "> On Mon, Nov 22, 2026 Acme Procurement wrote:",
+    "> Old price was $9.00 per unit.",
+  ].join("\n");
+
+  const stripped = stripQuotedReply(email);
+  assert.match(stripped, /\$8\.70\/unit/);
+  assert.match(stripped, /Shipping is included\./);
+  assert.doesNotMatch(stripped, /\$9\.00/);
+});
+
+test("stripQuotedReply keeps a short unquoted reply instead of recovering the quote", () => {
+  const email = [
+    "Sure",
+    "",
+    "> We can do $9.00/unit.",
+    "",
+    "-- ",
+    "Harbor Supply",
+  ].join("\n");
+
+  const stripped = stripQuotedReply(email);
+  assert.match(stripped, /^Sure/);
+  assert.doesNotMatch(stripped, /\$9\.00/);
 });
 
 test("email templates render RFQ, counteroffer, question reply, and PO bodies cleanly", () => {
@@ -130,6 +254,7 @@ test("email templates render RFQ, counteroffer, question reply, and PO bodies cl
     storeAddress: "1450 Valencia St, San Francisco, CA 94110",
   });
   assert.match(po, /Purchase Order PO-2026-ABC123/);
+  assert.match(po, /\n\nApproved by/);
 });
 
 test("formatApprovalEmail lists recommendation and all supplier quotes", () => {
@@ -173,4 +298,5 @@ test("formatApprovalEmail lists recommendation and all supplier quotes", () => {
   assert.match(email, /Harbor Supply Co\./);
   assert.match(email, /\$532\.50 USD/);
   assert.match(email, /Reply APPROVE or REJECT/);
+  assert.match(email, /\n\nAll quotes:/);
 });

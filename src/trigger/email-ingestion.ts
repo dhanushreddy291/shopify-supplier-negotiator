@@ -2,45 +2,43 @@ import { logger, task, wait } from "@trigger.dev/sdk";
 import {
   bareAddress,
   fetchInboundEmail,
-  recipientTag,
   stripQuotedReply,
   threadTag,
   type InboundEmail,
 } from "../lib/email";
 import type { InboundReply } from "../lib/types";
 
-async function findWaitingToken(input: {
-  threadId?: string;
-  sender: string;
+const TOKEN_LOOKUP_ATTEMPTS = 5;
+const TOKEN_LOOKUP_DELAY_SECONDS = 2;
+
+export async function findWaitingToken(input: {
+  threadId: string;
   tokenId?: string;
 }): Promise<{ id: string; tags: string[] } | undefined> {
   if (input.tokenId) {
     const token = await wait.retrieveToken(input.tokenId);
-    if (token.status === "WAITING") {
-      return { id: token.id, tags: token.tags };
-    }
-    return undefined;
-  }
-
-  if (input.threadId) {
-    for await (const token of wait.listTokens({
-      status: "WAITING",
-      tags: [threadTag(input.threadId)],
-    })) {
-      return { id: token.id, tags: token.tags };
-    }
+    return token.status === "WAITING" ? { id: token.id, tags: token.tags } : undefined;
   }
 
   for await (const token of wait.listTokens({
     status: "WAITING",
-    tags: [recipientTag(input.sender)],
+    tags: [threadTag(input.threadId)],
   })) {
-    if (!token.tags.some((t) => t.startsWith("thread:"))) {
-      return { id: token.id, tags: token.tags };
-    }
+    return { id: token.id, tags: token.tags };
   }
-
   return undefined;
+}
+
+async function findWaitingTokenWithRetry(input: {
+  threadId: string;
+  tokenId?: string;
+}): Promise<{ id: string; tags: string[] } | undefined> {
+  let found = await findWaitingToken(input);
+  for (let attempt = 1; !found && !input.tokenId && attempt < TOKEN_LOOKUP_ATTEMPTS; attempt += 1) {
+    await wait.for({ seconds: TOKEN_LOOKUP_DELAY_SECONDS });
+    found = await findWaitingToken(input);
+  }
+  return found;
 }
 
 function tagValue(tags: string[], prefix: string): string | undefined {
@@ -69,9 +67,8 @@ export const ingestInboundEmailTask = task({
       email.text?.trim() || (email.html ? email.html.replace(/<[^>]+>/g, " ").trim() : "");
     const text = stripQuotedReply(rawBody);
 
-    const token = await findWaitingToken({
+    const token = await findWaitingTokenWithRetry({
       threadId: payload.threadId,
-      sender,
       tokenId: payload.tokenId,
     });
     if (!token) {

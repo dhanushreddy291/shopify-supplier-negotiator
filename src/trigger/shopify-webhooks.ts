@@ -15,31 +15,30 @@ export const onInventoryLevelUpdate = webhook({
   endpoint: shopify,
   filter: "header.x-shopify-topic == 'inventory_levels/update'",
   onEvent: async ({ event, headers, ctx }) => {
-    const data = event;
-    if (typeof data.available !== "number" || !Number.isFinite(data.available)) return;
+    if (typeof event.available !== "number" || !Number.isFinite(event.available)) return;
 
     const shopDomain = headers.get("x-shopify-shop-domain") ?? DEFAULT_SHOP;
-    const updatedAt = data.updated_at ?? headers.get("x-shopify-webhook-id") ?? ctx.run.id;
+    const updatedAt = event.updated_at ?? headers.get("x-shopify-webhook-id") ?? ctx.run.id;
 
     const key = await idempotencyKeys.create(
-      ["inventory-eval", shopDomain, String(data.inventory_item_id), String(data.available), updatedAt],
+      ["inventory-eval", shopDomain, String(event.inventory_item_id), String(event.available), updatedAt],
       { scope: "global" }
     );
 
     const handle = await evaluateInventoryTask.trigger(
       {
         shopDomain,
-        inventoryItemId: data.inventory_item_id,
-        locationId: data.location_id,
-        available: data.available,
+        inventoryItemId: event.inventory_item_id,
+        locationId: event.location_id,
+        available: event.available,
       },
       { idempotencyKey: key, concurrencyKey: shopDomain }
     );
 
     logger.info("Enqueued inventory evaluation", {
       shopDomain,
-      inventoryItemId: data.inventory_item_id,
-      available: data.available,
+      inventoryItemId: event.inventory_item_id,
+      available: event.available,
       runId: handle.id,
     });
   },

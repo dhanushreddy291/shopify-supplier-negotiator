@@ -4,7 +4,6 @@ import { findProduct, suppliersForProduct } from "../lib/catalog";
 import {
   isMockMode,
   newPurchaseOrderNumber,
-  recipientTag,
   sendEmail,
   threadTag,
 } from "../lib/email";
@@ -126,8 +125,7 @@ export const procurementCaseTask = task({
         `case:${caseId}`,
         `supplier:${recommendation.supplierId}`,
         "round:1",
-        recipientTag(OWNER_EMAIL),
-        ...(approvalSent.threadId ? [threadTag(approvalSent.threadId)] : []),
+        threadTag(approvalSent.threadId),
       ],
     });
 
