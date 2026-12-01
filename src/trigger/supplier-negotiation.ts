@@ -29,6 +29,7 @@ export type SupplierNegotiationResult = {
 export const negotiateWithSupplierTask = task({
   id: "negotiate-with-supplier",
   concurrency: modelCallLimit,
+  retry: { maxAttempts: 1 },
   run: async (payload: {
     caseId: string;
     supplier: Supplier;
@@ -37,6 +38,7 @@ export const negotiateWithSupplierTask = task({
   }): Promise<SupplierNegotiationResult> => {
     const { caseId, supplier, product, orderQuantity } = payload;
     let round = 0;
+    let inFlight = false;
     let lastReply: InboundReply | undefined;
 
     metadata
@@ -61,60 +63,72 @@ export const negotiateWithSupplierTask = task({
     }
 
     async function sendAndWait(text: string): Promise<SupplierEmailOutcome> {
+      if (inFlight || round >= MAX_NEGOTIATION_ROUNDS) {
+        return {
+          rejected: true,
+          round,
+          reason: "No additional outbound emails are allowed; call finishNegotiation now.",
+        };
+      }
+      inFlight = true;
       round += 1;
       metadata.set("round", round);
 
-      const subject =
-        round === 1
-          ? `Quote request: ${orderQuantity} × ${product.title}`
-          : `Re: Quote request: ${orderQuantity} × ${product.title}`;
+      try {
+        const subject =
+          round === 1
+            ? `Quote request: ${orderQuantity} × ${product.title}`
+            : `Re: Quote request: ${orderQuantity} × ${product.title}`;
 
-      const replyThread =
-        lastReply?.inboxId && lastReply?.threadId
-          ? {
-              inboxId: lastReply.inboxId,
-              threadId: lastReply.threadId,
-              emailId: lastReply.emailId,
-            }
+        const replyThread =
+          lastReply?.inboxId && lastReply?.threadId
+            ? {
+                inboxId: lastReply.inboxId,
+                threadId: lastReply.threadId,
+                emailId: lastReply.emailId,
+              }
+            : undefined;
+
+        const preCreatedToken = replyThread
+          ? await createWaitToken(replyThread.threadId)
           : undefined;
 
-      const preCreatedToken = replyThread
-        ? await createWaitToken(replyThread.threadId)
-        : undefined;
+        const sent = await sendEmail({
+          to: supplier.email,
+          subject,
+          text: text.trim(),
+          idempotencyKey: `rfq-email:${caseId}:${supplier.id}:${round}`,
+          replyToThread: replyThread,
+        });
 
-      const sent = await sendEmail({
-        to: supplier.email,
-        subject,
-        text: text.trim(),
-        idempotencyKey: `rfq-email:${caseId}:${supplier.id}:${round}`,
-        replyToThread: replyThread,
-      });
+        const token = preCreatedToken ?? (await createWaitToken(sent.threadId));
 
-      const token = preCreatedToken ?? (await createWaitToken(sent.threadId));
+        if (isMockMode()) {
+          await tasks.trigger(
+            "simulate-supplier-reply",
+            {
+              tokenId: token.id,
+              threadId: sent.threadId,
+              supplierId: supplier.id,
+              sku: product.sku,
+              round,
+              subject,
+            },
+            { delay: "3s", idempotencyKey: `sim-reply:${token.id}` }
+          );
+        }
 
-      if (isMockMode()) {
-        await tasks.trigger(
-          "simulate-supplier-reply",
-          {
-            tokenId: token.id,
-            threadId: sent.threadId,
-            supplierId: supplier.id,
-            sku: product.sku,
-            round,
-            subject,
-          },
-          { delay: "3s", idempotencyKey: `sim-reply:${token.id}` }
-        );
+        const waited = await wait.forToken<InboundReply>(token.id);
+        if (!waited.ok) {
+          logger.warn("Supplier timed out", { caseId, supplierId: supplier.id, round });
+          return { timedOut: true, round };
+        }
+
+        lastReply = waited.output;
+        return { timedOut: false, round, replyText: waited.output.text };
+      } finally {
+        inFlight = false;
       }
-
-      const waited = await wait.forToken<InboundReply>(token.id);
-      if (!waited.ok) {
-        logger.warn("Supplier timed out", { caseId, supplierId: supplier.id, round });
-        return { timedOut: true, round };
-      }
-
-      lastReply = waited.output;
-      return { timedOut: false, round, replyText: waited.output.text };
     }
 
     const initial = await sendAndWait(
@@ -127,7 +141,7 @@ export const negotiateWithSupplierTask = task({
       })
     );
 
-    if (initial.timedOut) {
+    if ("rejected" in initial || initial.timedOut) {
       return {
         supplierId: supplier.id,
         supplierName: supplier.name,

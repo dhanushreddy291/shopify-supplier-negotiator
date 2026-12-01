@@ -26,7 +26,22 @@ type InventoryItemResponse = {
       variant: { product: { title: string } } | null;
     } | null;
   };
+  errors?: Array<{ message: string }>;
 };
+
+const MYSHOPIFY_DOMAIN_RE = /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/i;
+
+export function assertValidShopDomain(shopDomain: string): string {
+  const normalized = shopDomain.trim().toLowerCase();
+  if (!MYSHOPIFY_DOMAIN_RE.test(normalized)) {
+    throw new Error(`Invalid Shopify shop domain: ${shopDomain}`);
+  }
+  const configured = process.env.SHOPIFY_STORE_DOMAIN?.trim().toLowerCase();
+  if (configured && normalized !== configured) {
+    throw new Error(`Unexpected Shopify shop domain: ${shopDomain}`);
+  }
+  return normalized;
+}
 
 export async function enrichInventoryLevel(input: {
   shopDomain: string;
@@ -41,8 +56,9 @@ export async function enrichInventoryLevel(input: {
   const locationId = String(input.locationId);
 
   if (token) {
+    const shopDomain = assertValidShopDomain(input.shopDomain);
     const response = await fetch(
-      `https://${input.shopDomain}/admin/api/${apiVersion}/graphql.json`,
+      `https://${shopDomain}/admin/api/${apiVersion}/graphql.json`,
       {
         method: "POST",
         headers: {
@@ -59,6 +75,12 @@ export async function enrichInventoryLevel(input: {
     }
 
     const payload = (await response.json()) as InventoryItemResponse;
+    if (payload.errors?.length) {
+      throw new Error(
+        `Shopify GraphQL error: ${payload.errors.map((e) => e.message).join("; ")}`
+      );
+    }
+
     const item = payload.data?.inventoryItem;
     if (item?.sku) {
       return {

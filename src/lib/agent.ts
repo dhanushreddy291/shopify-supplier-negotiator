@@ -44,7 +44,8 @@ function getModel() {
 
 export type SupplierEmailOutcome =
   | { timedOut: true; round: number }
-  | { timedOut: false; round: number; replyText: string };
+  | { timedOut: false; round: number; replyText: string }
+  | { rejected: true; round: number; reason: string };
 
 export type NegotiationOutcome = {
   status: "quoted" | "no_response" | "declined";
@@ -139,6 +140,7 @@ export async function runNegotiationAgent(input: {
       }),
     },
     toolChoice: "required",
+    providerOptions: { openai: { parallelToolCalls: false } },
     stopWhen: [hasToolCall("finishNegotiation"), isStepCount(maxRounds + 2)],
     prepareStep: async () => {
       if (getRoundsUsed() >= maxRounds) {
@@ -219,7 +221,7 @@ export async function recommendSupplier(input: {
   const result = await generateText({
     model: getModel(),
     system:
-      "You are the procurement lead. Pick the single best supplier quote balancing total landed cost and lead time, explain why in 2-3 sentences for the store owner, and list up to 3 concrete risks.",
+      "You are the procurement lead. Pick the single best supplier quote balancing total landed cost, lead time, and whether MOQ fits the order quantity (flag MOQ or non-USD currency caveats as risks). Explain why in 2-3 sentences for the store owner, and list up to 3 concrete risks.",
     prompt: [
       `SKU: ${input.sku} | Quantity: ${input.quantity}`,
       `Quotes: ${JSON.stringify(quotesWithTotals)}`,
@@ -229,9 +231,8 @@ export async function recommendSupplier(input: {
     telemetry: { isEnabled: true, functionId: "recommend-supplier" },
   });
 
-  const chosen =
-    quotesWithTotals.find((q) => q.supplierId === result.output.supplierId) ??
-    quotesWithTotals.sort((a, b) => a.total - b.total)[0]!;
+  const matched = quotesWithTotals.find((q) => q.supplierId === result.output.supplierId);
+  const chosen = matched ?? [...quotesWithTotals].sort((a, b) => a.total - b.total)[0]!;
 
   return {
     supplierId: chosen.supplierId,
@@ -242,8 +243,10 @@ export async function recommendSupplier(input: {
     shippingCost: chosen.shippingCost,
     total: chosen.total,
     paymentTerms: chosen.paymentTerms || "Net 30",
-    rationale: result.output.rationale,
-    risks: result.output.risks,
+    rationale: matched
+      ? result.output.rationale
+      : `Selected lowest total landed cost quote ($${chosen.total.toFixed(2)}, ${chosen.leadTimeDays}d lead time).`,
+    risks: matched ? result.output.risks : [],
   };
 }
 

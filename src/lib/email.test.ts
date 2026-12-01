@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   bareAddress,
   getEmailMode,
+  htmlToText,
   isMockMode,
   newCaseId,
   newPurchaseOrderNumber,
@@ -11,6 +12,7 @@ import {
   stripQuotedReply,
   threadTag,
 } from "./email";
+import { assertValidShopDomain } from "./shopify";
 import {
   formatApprovalEmail,
   formatCounterofferEmail,
@@ -299,4 +301,39 @@ test("formatApprovalEmail lists recommendation and all supplier quotes", () => {
   assert.match(email, /\$532\.50 USD/);
   assert.match(email, /Reply APPROVE or REJECT/);
   assert.match(email, /\n\nAll quotes:/);
+});
+
+test("htmlToText preserves line breaks, drops style blocks, and lets stripQuotedReply work", () => {
+  const html = [
+    "<style>.sig { color: gray; }</style>",
+    "<div>We can do $8.60/unit &amp; 5 days lead time.<br>Shipping is $80.</div>",
+    "<div>On Mon, Nov 22, 2026 Acme Procurement wrote:</div>",
+    "<blockquote>Old price was $9.50/unit.</blockquote>",
+  ].join("");
+
+  const text = stripQuotedReply(htmlToText(html));
+  assert.match(text, /\$8\.60\/unit & 5 days lead time\./);
+  assert.match(text, /Shipping is \$80\./);
+  assert.doesNotMatch(text, /color: gray/);
+  assert.doesNotMatch(text, /\$9\.50/);
+});
+
+test("assertValidShopDomain rejects malformed or mismatched Shopify domains", () => {
+  const saved = process.env.SHOPIFY_STORE_DOMAIN;
+  try {
+    delete process.env.SHOPIFY_STORE_DOMAIN;
+    assert.equal(assertValidShopDomain("Acme-Coffee.myshopify.com"), "acme-coffee.myshopify.com");
+    assert.throws(() => assertValidShopDomain("evil.com/path#"), /Invalid Shopify shop domain/);
+    assert.throws(() => assertValidShopDomain("store.example.com"), /Invalid Shopify shop domain/);
+
+    process.env.SHOPIFY_STORE_DOMAIN = "acme-coffee.myshopify.com";
+    assert.equal(assertValidShopDomain("acme-coffee.myshopify.com"), "acme-coffee.myshopify.com");
+    assert.throws(
+      () => assertValidShopDomain("other-store.myshopify.com"),
+      /Unexpected Shopify shop domain/
+    );
+  } finally {
+    if (saved === undefined) delete process.env.SHOPIFY_STORE_DOMAIN;
+    else process.env.SHOPIFY_STORE_DOMAIN = saved;
+  }
 });

@@ -1,7 +1,9 @@
 import { logger, task, wait } from "@trigger.dev/sdk";
+import { SUPPLIERS } from "../lib/catalog";
 import {
   bareAddress,
   fetchInboundEmail,
+  htmlToText,
   stripQuotedReply,
   threadTag,
   type InboundEmail,
@@ -46,6 +48,19 @@ function tagValue(tags: string[], prefix: string): string | undefined {
   return match ? match.slice(prefix.length + 1) : undefined;
 }
 
+function expectedSenderForToken(tags: string[]): string | undefined {
+  const kind = tagValue(tags, "kind");
+  if (kind === "approval") {
+    return bareAddress(process.env.OWNER_EMAIL || "owner@example.com");
+  }
+  if (kind === "rfq") {
+    const supplierId = tagValue(tags, "supplier");
+    const supplier = supplierId ? SUPPLIERS[supplierId] : undefined;
+    return supplier ? bareAddress(supplier.email) : undefined;
+  }
+  return undefined;
+}
+
 export const ingestInboundEmailTask = task({
   id: "ingest-inbound-email",
   concurrency: { total: 20 },
@@ -63,8 +78,7 @@ export const ingestInboundEmailTask = task({
 
     const sender = bareAddress(email.from);
     const subject = email.subject ?? "";
-    const rawBody =
-      email.text?.trim() || (email.html ? email.html.replace(/<[^>]+>/g, " ").trim() : "");
+    const rawBody = email.text?.trim() || (email.html ? htmlToText(email.html) : "");
     const text = stripQuotedReply(rawBody);
 
     const token = await findWaitingTokenWithRetry({
@@ -80,13 +94,24 @@ export const ingestInboundEmailTask = task({
       return { status: "ignored" as const, reason: "no-open-request" };
     }
 
+    const expectedSender = expectedSenderForToken(token.tags);
+    if (expectedSender && sender !== expectedSender) {
+      logger.warn("Ignoring inbound email from unexpected sender", {
+        threadId: payload.threadId,
+        sender,
+        expectedSender,
+        emailId: email.id,
+      });
+      return { status: "ignored" as const, reason: "unexpected-sender" };
+    }
+
     if (process.env.DEMO_FAIL_EMAIL_INGESTION === "1") {
       throw new Error("DEMO_FAIL_EMAIL_INGESTION=1: simulated ingestion failure for bulk replay");
     }
 
     const reply: InboundReply = {
       emailId: email.id,
-      inboxId: payload.mockEmail ? undefined : payload.inboxId,
+      inboxId: payload.inboxId,
       threadId: payload.threadId,
       from: sender,
       subject,

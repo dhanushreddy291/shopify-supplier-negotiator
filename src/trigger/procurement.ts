@@ -1,7 +1,8 @@
-import { logger, metadata, task, tasks, wait } from "@trigger.dev/sdk";
+import { idempotencyKeys, logger, metadata, task, tasks, wait } from "@trigger.dev/sdk";
 import { classifyOwnerReply, recommendSupplier } from "../lib/agent";
 import { findProduct, suppliersForProduct } from "../lib/catalog";
 import {
+  bareAddress,
   isMockMode,
   newPurchaseOrderNumber,
   sendEmail,
@@ -44,6 +45,7 @@ function trackCase(record: ProcurementCase): ProcurementCase {
 export const procurementCaseTask = task({
   id: "procurement-case",
   concurrency: [{ total: 25 }, modelCallLimit],
+  retry: { maxAttempts: 1 },
   run: async (payload: ProcurementPayload) => {
     const { caseId, shopDomain, inventory, orderQuantity } = payload;
     const now = new Date().toISOString();
@@ -70,11 +72,15 @@ export const procurementCaseTask = task({
     }
 
     // 2. Negotiate with each supplier in parallel via durable child tasks.
-    const batch = await negotiateWithSupplierTask.batchTriggerAndWait(
-      panel.map((supplier) => ({
+    const batchItems = await Promise.all(
+      panel.map(async (supplier) => ({
         payload: { caseId, supplier, product, orderQuantity },
+        options: {
+          idempotencyKey: await idempotencyKeys.create(["negotiate", caseId, supplier.id]),
+        },
       }))
     );
+    const batch = await negotiateWithSupplierTask.batchTriggerAndWait(batchItems);
 
     const quotes: SupplierQuote[] = batch.runs.flatMap((r) =>
       r.ok && r.output.status === "quoted" && r.output.finalQuote
@@ -149,7 +155,7 @@ export const procurementCaseTask = task({
     const waited = await wait.forToken<InboundReply>(approvalToken.id);
 
     let approval: ApprovalDecision | undefined;
-    if (waited.ok) {
+    if (waited.ok && bareAddress(waited.output.from) === bareAddress(OWNER_EMAIL)) {
       const intent = await classifyOwnerReply({
         subject: waited.output.subject,
         text: waited.output.text,
@@ -202,6 +208,7 @@ export const procurementCaseTask = task({
       subject: `Purchase Order ${po.number} · ${po.quantity} × ${po.productTitle}`,
       text: formatPurchaseOrderEmail({ po, storeName: STORE_NAME, storeAddress: STORE_ADDRESS }),
       idempotencyKey: `po-email:${caseId}`,
+      resolveThread: false,
     });
     po.emailId = sent.id;
 
@@ -213,6 +220,7 @@ export const procurementCaseTask = task({
       subject: `Ordered: ${po.number} · ${po.quantity} × ${po.productTitle}`,
       text: `Purchase order ${po.number} ($${po.total.toFixed(2)}) has been sent to ${winner.name}.\nRequested delivery: ${po.requestedDeliveryDate}.`,
       idempotencyKey: `po-confirm:${caseId}`,
+      resolveThread: false,
     });
 
     logger.info("Purchase order placed", { caseId, poNumber: po.number, total: po.total });

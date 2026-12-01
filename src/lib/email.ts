@@ -62,6 +62,7 @@ export async function sendEmail(input: {
   text: string;
   idempotencyKey: string;
   replyToThread?: ReplyThreadRef;
+  resolveThread?: boolean;
 }): Promise<{ id: string; threadId: string }> {
   if (isMockMode()) {
     const id = `mock_${input.idempotencyKey}`;
@@ -127,6 +128,17 @@ export async function sendEmail(input: {
     throw new Error(`Failed to send inbox draft: ${sendError.message}`);
   }
 
+  if (input.resolveThread === false) {
+    const emailId = sent?.id ?? created.id;
+    logger.info("Email sent via Resend Inbox", {
+      id: emailId,
+      draftId: created.id,
+      to: input.to,
+      subject: input.subject,
+    });
+    return { id: emailId, threadId: "" };
+  }
+
   const { emailId, threadId } = await resolveSentThread({
     inboxId,
     draftId: created.id,
@@ -144,7 +156,7 @@ export async function sendEmail(input: {
 }
 
 const THREAD_RESOLVE_ATTEMPTS = 4;
-const THREAD_RESOLVE_DELAY_MS = 250;
+const THREAD_RESOLVE_BASE_DELAY_MS = 500;
 
 async function resolveSentThread(input: {
   inboxId: string;
@@ -156,7 +168,7 @@ async function resolveSentThread(input: {
   let lastError: string | undefined;
 
   for (let attempt = 0; attempt < THREAD_RESOLVE_ATTEMPTS; attempt += 1) {
-    if (attempt > 0) await sleep(THREAD_RESOLVE_DELAY_MS);
+    if (attempt > 0) await sleep(THREAD_RESOLVE_BASE_DELAY_MS * attempt);
 
     const { data: draft, error } = await resend.inboxes.drafts.get({
       inboxId: input.inboxId,
@@ -195,7 +207,7 @@ async function findThreadContainingEmail(
   const { data, error } = await resend.inboxes.threads.list({
     inboxId,
     folders: ["sent"],
-    limit: 10,
+    limit: 5,
   });
   if (error || !data) {
     throw new Error(`Failed to list inbox threads: ${error?.message ?? "no data"}`);
@@ -205,7 +217,7 @@ async function findThreadContainingEmail(
     const { data: emails, error: emailError } = await resend.inboxes.threads.emails.list({
       inboxId,
       threadId: thread.id,
-      limit: 10,
+      limit: 5,
     });
     if (emailError || !emails) {
       throw new Error(`Failed to list thread emails: ${emailError?.message ?? "no data"}`);
@@ -252,6 +264,23 @@ export async function fetchInboundEmail(input: {
 
 export function bareAddress(raw: string): string {
   return (raw.match(/<([^<>]+)>/)?.[1] ?? raw).trim().toLowerCase();
+}
+
+export function htmlToText(html: string): string {
+  return html
+    .replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(?:p|div|li|tr|h[1-6]|blockquote)>/gi, "\n")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 }
 
 function isAttributionHeader(line: string): boolean {

@@ -47,8 +47,7 @@ export const evaluateInventoryTask = task({
       },
       {
         idempotencyKey,
-        idempotencyKeyTTL: "12h",
-        concurrencyKey: payload.shopDomain,
+        idempotencyKeyTTL: "7d",
         tags: ["procurement", `sku:${inventory.sku}`, `case:${caseId}`],
       }
     );

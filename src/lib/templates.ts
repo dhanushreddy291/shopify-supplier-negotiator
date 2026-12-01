@@ -83,7 +83,8 @@ export function formatApprovalEmail(input: {
   const rows = quotes
     .map((q) => {
       const landed = q.unitPrice * rec.quantity + q.shippingCost;
-      return `- ${q.supplierName}: $${landed.toFixed(2)} landed ($${q.unitPrice.toFixed(2)}/unit + $${q.shippingCost.toFixed(2)} shipping), ${q.leadTimeDays}d`;
+      const moqNote = q.moq > rec.quantity ? `, MOQ ${q.moq}` : "";
+      return `- ${q.supplierName}: $${landed.toFixed(2)} landed ($${q.unitPrice.toFixed(2)}/unit + $${q.shippingCost.toFixed(2)} shipping), ${q.leadTimeDays}d${moqNote}`;
     })
     .join("\n");
 
